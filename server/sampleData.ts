@@ -449,6 +449,18 @@ export async function ensureDemoPatientSeeded(): Promise<string> {
     if (!existingNames.has(spec.fileName)) {
       const stats = fs.statSync(outPath);
       const extracted = await extractTextFromFile(outPath, 'application/pdf');
+      // If pdfjs worker is unavailable in a serverless runtime, fall back to the exact generated PDF text
+      const fallbackPages = spec.pages.map((p, idx) => ({
+        pageNumber: idx + 1,
+        text: `${p.heading}\n${p.lines.join('\n')}`.trim(),
+      }));
+      const useFallback = extracted.fullText.trim().length === 0;
+      const pages = useFallback ? fallbackPages : extracted.pages;
+      const fullText = useFallback
+        ? fallbackPages.map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`).join('\n\n')
+        : extracted.fullText;
+      const pageCount = useFallback ? fallbackPages.length : extracted.pageCount;
+
       insertDocument({
         patientId: patient.id,
         fileName: spec.fileName,
@@ -457,15 +469,15 @@ export async function ensureDemoPatientSeeded(): Promise<string> {
         mimeType: 'application/pdf',
         filePath: outPath,
         fileSize: stats.size,
-        pageCount: extracted.pageCount,
+        pageCount,
         uploadDate: new Date().toISOString(),
         documentDate: spec.documentDate,
         facilityName: spec.facilityName,
-        extractedText: extracted.fullText,
-        pagesJson: JSON.stringify(extracted.pages),
-        extractionMethod: extracted.extractionMethod,
-        needsOcr: extracted.needsOcr,
-        status: extracted.fullText.length > 0 ? 'text_extracted' : 'uploaded',
+        extractedText: fullText,
+        pagesJson: JSON.stringify(pages),
+        extractionMethod: useFallback ? 'pdf_text' : extracted.extractionMethod,
+        needsOcr: useFallback ? false : extracted.needsOcr,
+        status: fullText.length > 0 ? 'text_extracted' : 'uploaded',
       });
     }
   }
