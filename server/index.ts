@@ -70,7 +70,11 @@ function ensureSeededOnce(): Promise<string> {
   return seedPromise;
 }
 
-app.use('/api', async (_req: Request, _res: Response, next: NextFunction) => {
+app.use('/api', async (req: Request, _res: Response, next: NextFunction) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
   try {
     await ensureSeededOnce();
     next();

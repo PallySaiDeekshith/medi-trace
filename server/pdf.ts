@@ -50,65 +50,107 @@ export async function extractTextFromFile(
 
   // PDF files via pdfjs-dist legacy ESM build
   if (mimeType === 'application/pdf' || ext === '.pdf') {
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const data = new Uint8Array(fs.readFileSync(filePath));
-    const loadingTask = pdfjs.getDocument({
-      data,
-      useSystemFonts: true,
-      disableFontFace: true,
-      verbosity: 0,
-    });
-    const pdfDoc = await loadingTask.promise;
-    const pages: ExtractedPage[] = [];
-
-    for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-      const page = await pdfDoc.getPage(pageNum);
-      const textContent = await page.getTextContent();
-      const lines: string[] = [];
-      let lastY: number | null = null;
-      let currentLine = '';
-
-      for (const item of textContent.items) {
-        if (!('str' in item)) continue;
-        const textItem = item as { str: string; transform?: number[]; hasEOL?: boolean };
-        const y = textItem.transform ? Math.round(textItem.transform[5]) : null;
-        if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
-          if (currentLine.trim()) lines.push(currentLine.trim());
-          currentLine = textItem.str;
-        } else {
-          currentLine += (currentLine && textItem.str && !currentLine.endsWith(' ') ? ' ' : '') + textItem.str;
-        }
-        lastY = y;
-        if (textItem.hasEOL && currentLine.trim()) {
-          lines.push(currentLine.trim());
-          currentLine = '';
-          lastY = null;
-        }
+    try {
+      // Minimal globals required by pdfjs-dist v5 in headless Node/Vercel serverless environments
+      const g = globalThis as Record<string, unknown>;
+      if (typeof g.DOMMatrix === 'undefined') {
+        g.DOMMatrix = class DOMMatrix {
+          a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
+          constructor(_init?: unknown) {}
+          multiplySelf() { return this; }
+          preMultiplySelf() { return this; }
+          translate() { return this; }
+          scale() { return this; }
+          rotate() { return this; }
+          invertSelf() { return this; }
+          transformPoint(p?: { x?: number; y?: number }) { return { x: p?.x ?? 0, y: p?.y ?? 0, z: 0, w: 1 }; }
+        };
       }
-      if (currentLine.trim()) lines.push(currentLine.trim());
+      if (typeof g.Path2D === 'undefined') {
+        g.Path2D = class Path2D { addPath() {} };
+      }
+      if (typeof g.ImageData === 'undefined') {
+        g.ImageData = class ImageData {
+          data: Uint8ClampedArray;
+          width: number;
+          height: number;
+          constructor(w: number, h: number) {
+            this.width = w;
+            this.height = h;
+            this.data = new Uint8ClampedArray(w * h * 4);
+          }
+        };
+      }
 
-      pages.push({
-        pageNumber: pageNum,
-        text: lines.join('\n').trim(),
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const data = new Uint8Array(fs.readFileSync(filePath));
+      const loadingTask = pdfjs.getDocument({
+        data,
+        useSystemFonts: true,
+        disableFontFace: true,
+        verbosity: 0,
       });
+      const pdfDoc = await loadingTask.promise;
+      const pages: ExtractedPage[] = [];
+
+      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+        const page = await pdfDoc.getPage(pageNum);
+        const textContent = await page.getTextContent();
+        const lines: string[] = [];
+        let lastY: number | null = null;
+        let currentLine = '';
+
+        for (const item of textContent.items) {
+          if (!('str' in item)) continue;
+          const textItem = item as { str: string; transform?: number[]; hasEOL?: boolean };
+          const y = textItem.transform ? Math.round(textItem.transform[5]) : null;
+          if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            currentLine = textItem.str;
+          } else {
+            currentLine += (currentLine && textItem.str && !currentLine.endsWith(' ') ? ' ' : '') + textItem.str;
+          }
+          lastY = y;
+          if (textItem.hasEOL && currentLine.trim()) {
+            lines.push(currentLine.trim());
+            currentLine = '';
+            lastY = null;
+          }
+        }
+        if (currentLine.trim()) lines.push(currentLine.trim());
+
+        pages.push({
+          pageNumber: pageNum,
+          text: lines.join('\n').trim(),
+        });
+      }
+
+      const fullText = pages
+        .map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
+        .join('\n\n')
+        .trim();
+
+      const totalAlnum = fullText.replace(/[^a-zA-Z0-9]/g, '').length;
+      const avgCharsPerPage = pdfDoc.numPages > 0 ? totalAlnum / pdfDoc.numPages : 0;
+      const needsOcr = avgCharsPerPage < 40;
+
+      return {
+        fullText,
+        pages,
+        pageCount: pdfDoc.numPages,
+        needsOcr,
+        extractionMethod: needsOcr ? 'pdf_requires_ocr' : 'pdf_text',
+      };
+    } catch {
+      // Serverless fallback: let Gemini multimodal OCR read the PDF directly
+      return {
+        fullText: '',
+        pages: [],
+        pageCount: 1,
+        needsOcr: true,
+        extractionMethod: 'pdf_requires_ocr',
+      };
     }
-
-    const fullText = pages
-      .map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
-      .join('\n\n')
-      .trim();
-
-    const totalAlnum = fullText.replace(/[^a-zA-Z0-9]/g, '').length;
-    const avgCharsPerPage = pdfDoc.numPages > 0 ? totalAlnum / pdfDoc.numPages : 0;
-    const needsOcr = avgCharsPerPage < 40;
-
-    return {
-      fullText,
-      pages,
-      pageCount: pdfDoc.numPages,
-      needsOcr,
-      extractionMethod: needsOcr ? 'pdf_requires_ocr' : 'pdf_text',
-    };
   }
 
   // Fallback: attempt UTF-8 read
